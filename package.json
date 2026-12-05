@@ -1,0 +1,32 @@
+{
+    "name": "paymentgateway",
+    "version": "0.1.0",
+    "private": true,
+    "description": "Simulador de gateway de pagamentos AmploPay (teste técnico, dados fictícios)",
+    "workspaces": [
+        "backend",
+        "provider",
+        "webhook-receiver",
+        "frontend"
+    ],
+    "scripts": {
+        "dev": "concurrently -k -n gateway,provider,receptor,front -c blue,magenta,yellow,green \"npm run dev -w backend\" \"npm run dev -w provider\" \"npm run dev -w webhook-receiver\" \"npm run dev -w frontend\"",
+        "build": "npm run build --workspaces --if-present",
+        "lint": "eslint . && npm run lint --workspaces --if-present",
+        "format": "prettier --write .",
+        "format:check": "prettier --check .",
+        "test": "npm run test --workspaces --if-present",
+        "typecheck": "npm run typecheck --workspaces --if-present"
+    },
+    "devDependencies": {
+        "@eslint/js": "^9.37.0",
+        "concurrently": "^9.1.2",
+        "eslint": "^9.37.0",
+        "eslint-config-prettier": "^10.1.8",
+        "eslint-plugin-import": "^2.32.0",
+        "globals": "^16.4.0",
+        "prettier": "^3.6.2",
+        "typescript": "^5.9.3",
+        "typescript-eslint": "^8.46.2"
+    }
+}

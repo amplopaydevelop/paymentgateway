@@ -1,0 +1,196 @@
+// Schema do simulador de gateway — fonte da verdade do modelo de dados.
+// SQLite não suporta enum nem Json no Prisma: status/tipos são String
+// validados na aplicação, payloads são JSON serializado em String.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Prisma 7: a URL de conexão vive no prisma.config.ts, não no schema.
+datasource db {
+  provider = "sqlite"
+}
+
+/// Produtor fictício (vendedor de produto digital).
+model Producer {
+  id            String   @id @default(cuid())
+  name          String
+  slug          String   @unique
+  webhookUrl    String
+  /// Segredo HMAC fictício (nada real) para assinar webhooks.
+  webhookSecret String
+  /// Taxa em pontos-base: 479 = 4,79%.
+  feePercentBps Int
+  feeFixedCents Int
+  /// Dias de janela "a liberar" antes do saldo ficar disponível.
+  releaseDays   Int      @default(2)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  charges          Charge[]
+  withdrawals      Withdrawal[]
+  ledgerEntries    LedgerEntry[]
+  webhookDeliveries WebhookDelivery[]
+}
+
+/// Cobrança criada pelo produtor (Etapa 1).
+model Charge {
+  id             String    @id @default(cuid())
+  producerId     String
+  producer       Producer  @relation(fields: [producerId], references: [id])
+  /// Sempre inteiro em centavos (R$ 19,70 = 1970).
+  amountCents    Int
+  /// "pix" | "card"
+  method         String
+  /// PENDENTE | AGUARDANDO_RESPOSTA | PAGO | RECUSADO | FALHOU | EXPIRADO
+  status         String    @default("PENDENTE")
+  buyerName      String
+  buyerEmail     String
+  /// Código Pix a pagar (quando method = pix).
+  pixCode        String?
+  /// Referência da transação no provedor.
+  providerRef    String?
+  /// Chave efetiva `${producerId}:charge:${key}` (DECISOES 29) — escopada
+  /// por produtor+endpoint; não é o header cru.
+  idempotencyKey String    @unique
+  /// Hash do payload: chave repetida com corpo diferente = conflito (409).
+  requestHash    String
+  failureReason  String?
+  expiresAt      DateTime?
+  paidAt         DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  webhookDeliveries WebhookDelivery[]
+  ledgerEntries     LedgerEntry[]
+  providerCallbacks ProviderCallback[]
+}
+
+/// Evento imutável da linha do tempo (tela de suporte).
+/// Genérico por design: sem FK — referencia por (entityType, entityId), o que
+/// permite registrar eventos mesmo de entidades de outros contextos.
+model TimelineEvent {
+  id         String @id @default(cuid())
+  /// "charge" | "withdrawal"
+  entityType String
+  entityId   String
+  /// Ex.: charge.created, charge.status_changed, webhook.attempt
+  type       String
+  message    String
+  /// JSON serializado com dados extras do evento.
+  data       String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId, createdAt])
+}
+
+/// Aviso recebido do provedor — UNIQUE em eventId = dedup (Etapa 2).
+model ProviderCallback {
+  id         String  @id @default(cuid())
+  /// Identificador único do aviso no provedor (dedup).
+  eventId    String  @unique
+  chargeId   String?
+  charge     Charge? @relation(fields: [chargeId], references: [id])
+  /// "payment.approved" | "payment.rejected" | ...
+  type       String
+  /// Payload bruto do aviso (JSON serializado).
+  payload    String
+  receivedAt DateTime @default(now())
+  processedAt DateTime?
+}
+
+/// Evento a entregar ao produtor via webhook assinado (Etapa 3).
+model WebhookDelivery {
+  id            String    @id @default(cuid())
+  /// Ex.: EV-3001 — chave de idempotência do evento no produtor.
+  eventId       String    @unique
+  producerId    String
+  producer      Producer  @relation(fields: [producerId], references: [id])
+  chargeId      String?
+  charge        Charge?   @relation(fields: [chargeId], references: [id])
+  /// "payment.approved" | ...
+  type          String
+  /// Corpo do evento (JSON serializado) — assinado com HMAC.
+  payload       String
+  /// PENDENTE | ENTREGUE | FALHOU (fila morta após 3 tentativas).
+  status        String    @default("PENDENTE")
+  /// Tentativas globais (log/histórico — nunca reseta).
+  attempts      Int       @default(0)
+  /// Tentativas do ciclo atual: zera no reenvio (Etapa 3 Q2 — "reiniciando
+  /// a sequência" T0, +30 s, +150 s). É o `attempt` enviado no corpo.
+  cycleAttempts Int       @default(0)
+  nextAttemptAt DateTime?
+  lastAttemptAt DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  attemptLogs WebhookAttempt[]
+}
+
+/// Cada tentativa de envio ao produtor, com resultado (Etapa 3).
+model WebhookAttempt {
+  id            String          @id @default(cuid())
+  deliveryId    String
+  delivery      WebhookDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  attemptNumber Int
+  /// HTTP status recebido, quando houver resposta.
+  httpStatus    Int?
+  /// success | http_error | timeout | connection_error | redirected
+  outcome       String
+  error         String?
+  durationMs    Int?
+  createdAt     DateTime        @default(now())
+
+  @@unique([deliveryId, attemptNumber])
+}
+
+/// Lançamento de saldo imutável (Etapa 4). Saldo = soma dos lançamentos.
+model LedgerEntry {
+  id           String      @id @default(cuid())
+  producerId   String
+  producer     Producer    @relation(fields: [producerId], references: [id])
+  chargeId     String?
+  charge       Charge?     @relation(fields: [chargeId], references: [id])
+  withdrawalId String?
+  withdrawal   Withdrawal? @relation(fields: [withdrawalId], references: [id])
+  /// CREDIT | DEBIT | RESERVE | REVERSAL — sinal dado pelo tipo, valor sempre positivo.
+  type         String
+  /// Sempre inteiro em centavos.
+  amountCents  Int
+  description  String
+  createdAt    DateTime    @default(now())
+
+  @@index([producerId, createdAt])
+}
+
+/// Pedido de saque do produtor (Etapa 5).
+model Withdrawal {
+  id             String    @id @default(cuid())
+  producerId     String
+  producer       Producer  @relation(fields: [producerId], references: [id])
+  /// Sempre inteiro em centavos.
+  amountCents    Int
+  /// PROCESSANDO | AGUARDANDO_RESPOSTA | CONCLUÍDO | RECUSADO | FALHOU
+  status         String    @default("PROCESSANDO")
+  idempotencyKey String    @unique
+  requestHash    String
+  providerRef    String?
+  failureReason  String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  ledgerEntries LedgerEntry[]
+}
+
+/// Resposta original guardada por Idempotency-Key (Etapa 1, Q3).
+model IdempotencyRecord {
+  key            String   @id
+  /// Hash do payload da requisição.
+  requestHash    String
+  /// "charge" | "withdrawal"
+  entityType     String
+  entityId       String
+  responseBody   String
+  responseStatus Int
+  createdAt      DateTime @default(now())
+}

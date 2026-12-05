@@ -1,0 +1,28 @@
+# dependências
+node_modules/
+
+# build
+dist/
+build/
+*.tsbuildinfo
+
+# banco local (SQLite)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# ambiente e segredos (nada real entra aqui)
+.env
+.env.*
+!.env.example
+
+# logs e cobertura
+*.log
+coverage/
+
+# editor e SO
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
